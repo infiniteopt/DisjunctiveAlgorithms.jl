@@ -14,21 +14,39 @@ struct _Subproblem
     rows::Vector{MOI.ConstraintIndex}
 end
 
+# A column for a problem variable, or a parameter at `value`
+_add_nlp_variable(nlp::MOI.ModelLike, ::Nothing) = MOI.add_variable(nlp)
+function _add_nlp_variable(nlp::MOI.ModelLike, value::Float64)
+    return first(MOI.add_constrained_variable(nlp, MOI.Parameter(value)))
+end
+
 # One copy of the variables, bounds, binary fixes (at 0 until a
 # combination is set), and global rows; disjunct rows depend on the
-# combination and are the caller's.
-function _add_copy(nlp::MOI.ModelLike, model::Optimizer, problem::_Problem)
-    variable_map = Dict{MOI.VariableIndex, MOI.VariableIndex}(
-        vi => MOI.add_variable(nlp) for vi in problem.variables)
+# combination and are the caller's. With `binaries_as_parameters` the
+# binaries are parameters at 0 and carry no fixes.
+function _add_copy(
+    nlp::MOI.ModelLike,
+    model::Optimizer,
+    problem::_Problem;
+    binaries_as_parameters::Bool = false
+    )
     indicators = Set(problem.binaries)
+    variable_map = Dict{MOI.VariableIndex, MOI.VariableIndex}(
+        vi => _add_nlp_variable(nlp,
+            binaries_as_parameters && vi in indicators ? 0.0 : nothing)
+        for vi in problem.variables)
     for ci in problem.variable_cis
         vi = MOI.get(model.cache, MOI.ConstraintFunction(), ci)
         vi in indicators && continue
         MOI.add_constraint(nlp, variable_map[vi],
             MOI.get(model.cache, MOI.ConstraintSet(), ci))
     end
-    fixes = Dict(binary => MOI.add_constraint(nlp, variable_map[binary],
-        MOI.EqualTo(0.0)) for binary in problem.binaries)
+    fixes = Dict{MOI.VariableIndex,
+        MOI.ConstraintIndex{MOI.VariableIndex, MOI.EqualTo{Float64}}}()
+    binaries_as_parameters || for binary in problem.binaries
+        fixes[binary] = MOI.add_constraint(nlp, variable_map[binary],
+            MOI.EqualTo(0.0))
+    end
     for ci in problem.linear_cis
         func = MOI.get(model.cache, MOI.ConstraintFunction(), ci)
         MOI.add_constraint(nlp, _map_to(variable_map, func),
@@ -119,7 +137,7 @@ function _solve_nlp(
             objective = MOI.get(sub.model, MOI.ObjectiveValue()),
             feasible = true, status = status)
     end
-    if Bool(MOI.get(model, UseNLPF()))
+    if MOI.get(model, UseNLPF())
         result = _solve_nlpf(model, problem, combination, warm_start;
             time_limit = time_limit)
         result === nothing || return (; result..., status = status)
@@ -128,8 +146,7 @@ function _solve_nlp(
         point = nothing, objective = Inf, feasible = false, status = status)
 end
 
-# Several combinations at once; the default method has no batch form
-# and takes them one at a time.
+# Several combinations at once, one at a time
 function _solve_nlps(
     method,
     model::Optimizer,
@@ -144,155 +161,23 @@ function _solve_nlps(
 end
 
 ################################################################################
-#                        BATCHED SUBPROBLEMS
+#                        EXAMODEL SUBPROBLEMS
 ################################################################################
 """
-    BatchedSubproblems()
+    ExaModelSubproblems()
 
-`SubproblemMethod` value that solves a vector of indicator combinations
-as one block-diagonal NLP through the `nlp_solver`: each combination
-gets its own copy of the variables and rows, and the objective is the
-sum of the copies' objectives. The copies do not interact, so the
-stacked solution is the sequential one; what changes is that the
-solver sees one large, regular problem, which is what GPU evaluators
-and factorizations need to pay off. A single combination is a batch of
-one. A batch whose joint solve fails (one infeasible copy makes the
-whole stack infeasible) falls back to the sequential path copy by copy,
-so the results match the default method exactly.
+`SubproblemMethod` value for an `nlp_solver` that is
+`ExaModels.Optimizer(MadNLP.madnlp, ...)` (needs `using ExaModels,
+MadNLP`). The NLP, and with [`UseNLPF`](@ref) its feasibility NLP, are
+each built once as an ExaModel with the indicator binaries as
+parameters, together with one MadNLP solver. Each combination only sets
+the binaries' parameter values and the start point, and restarts that
+solver with the remaining time as its `max_wall_time`. The models' rows
+never change, so every disjunct must be empty: write each disjunct row
+as a global row gated by its indicator binary (e.g.
+`g(x) - M (1 - z) <= 0`).
 """
-struct BatchedSubproblems end
-
-# the sequential subproblem is the fallback for failed batches
-struct _BatchedSubproblem
-    sequential::_Subproblem
-end
-
-_check_nlp_support(::BatchedSubproblems, model::Optimizer, problem::_Problem) =
-    _check_nlp_support(nothing, model, problem)
-
-function _build_subproblem(
-    ::BatchedSubproblems,
-    model::Optimizer,
-    problem::_Problem
-    )
-    return _BatchedSubproblem(_build_subproblem(nothing, model, problem))
-end
-
-function _solve_nlp(
-    method::BatchedSubproblems,
-    model::Optimizer,
-    problem::_Problem,
-    sub::_BatchedSubproblem,
-    combination::AbstractDict,
-    warm_start;
-    time_limit::Float64 = Inf
-    )
-    return only(_solve_nlps(method, model, problem, sub, [combination],
-        warm_start; time_limit))
-end
-
-# One stacked solve of the combinations as given; `nothing` when the
-# joint problem did not solve to a feasible point.
-function _solve_stack(
-    model::Optimizer,
-    problem::_Problem,
-    combinations::AbstractVector,
-    warm_start,
-    time_limit::Float64
-    )
-    nlp = _instantiate(model.nlp_solver)
-    copies = map(combinations) do combination
-        variable_map, fixes = _add_copy(nlp, model, problem)
-        _fix_combination(nlp, variable_map, fixes, problem, combination)
-        _set_warm_start(nlp, variable_map, warm_start)
-        return variable_map
-    end
-    objective = foldl((a, b) -> _combine(+, a, b),
-        (_map_to(variable_map, problem.objective) for variable_map in copies))
-    MOI.set(nlp, MOI.ObjectiveSense(), problem.sense)
-    MOI.set(nlp, MOI.ObjectiveFunction{typeof(objective)}(), objective)
-    _cap_remaining_time(nlp, time_limit)
-    MOI.optimize!(nlp)
-    _solved_and_feasible(nlp) || return nothing
-    status = MOI.get(nlp, MOI.TerminationStatus())
-    return map(zip(combinations, copies)) do (combination, variable_map)
-        point = _extract_point(nlp, problem, variable_map)
-        objective = MOI.Utilities.eval_variables(vi -> point[vi],
-            model.cache, problem.objective)
-        return (combination = combination, point = point,
-            objective = objective, feasible = true, status = status)
-    end
-end
-
-# Stacked feasibility pass: every copy slacked, sum of slacks minimized.
-# Copies with zero slack are feasible; the others' points are their
-# restoration points. `nothing` when even the slacked stack fails.
-function _solve_slacked_stack(
-    model::Optimizer,
-    problem::_Problem,
-    combinations::AbstractVector,
-    warm_start,
-    time_limit::Float64
-    )
-    nlp = _instantiate(model.nlp_solver)
-    copies = map(combinations) do combination
-        variable_map, u = _add_slacked_copy(nlp, model, problem, combination)
-        _set_warm_start(nlp, variable_map, warm_start)
-        return variable_map, u
-    end
-    MOI.set(nlp, MOI.ObjectiveSense(), MOI.MIN_SENSE)
-    MOI.set(nlp, MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
-        MOI.ScalarAffineFunction(
-            [MOI.ScalarAffineTerm(1.0, u) for (_, u) in copies], 0.0))
-    _cap_remaining_time(nlp, time_limit)
-    MOI.optimize!(nlp)
-    _solved_and_feasible(nlp) || return nothing
-    tolerance = Float64(MOI.get(model, SlackTolerance()))
-    feasible = [MOI.get(nlp, MOI.VariablePrimal(), u) <= tolerance
-        for (_, u) in copies]
-    points = [_extract_point(nlp, problem, variable_map)
-        for (variable_map, _) in copies]
-    return feasible, points
-end
-
-# Stack first; if one copy is infeasible the stack is, so classify the
-# copies with a stacked feasibility pass and re-stack the feasible
-# ones. Sequential solves remain only for a stack that fails on its
-# own account.
-function _solve_nlps(
-    ::BatchedSubproblems,
-    model::Optimizer,
-    problem::_Problem,
-    sub::_BatchedSubproblem,
-    combinations::AbstractVector,
-    warm_start;
-    time_limit::Float64 = Inf
-    )
-    sequential = () -> _solve_nlps(nothing, model, problem, sub.sequential,
-        combinations, warm_start; time_limit)
-    results = _solve_stack(model, problem, combinations, warm_start, time_limit)
-    results === nothing || return results
-    Bool(MOI.get(model, UseNLPF())) || return sequential()
-    restored = _solve_slacked_stack(model, problem, combinations, warm_start,
-        time_limit)
-    restored === nothing && return sequential()
-    feasible, points = restored
-    results = Vector{Any}(undef, length(combinations))
-    active = findall(feasible)
-    if !isempty(active)
-        solved = _solve_stack(model, problem, combinations[active],
-            warm_start, time_limit)
-        solved === nothing && (solved = _solve_nlps(nothing, model, problem,
-            sub.sequential, combinations[active], warm_start; time_limit))
-        results[active] .= solved
-    end
-    for i in findall(!, feasible)
-        results[i] = (combination = combinations[i], point = points[i],
-            objective = Inf, feasible = false,
-            status = MOI.LOCALLY_INFEASIBLE)
-    end
-    return results
-end
+struct ExaModelSubproblems end
 
 ################################################################################
 #                       NLPF (FEASIBILITY SUBPROBLEM)
@@ -317,15 +202,21 @@ end
 # row (bounds stay exact) and is minimized. Its solution is a
 # linearization site for an infeasible combination.
 # One slacked copy at a combination: bounds and binary fixes exact,
-# every row relaxed by the copy's nonnegative `u`.
+# every row relaxed by the copy's nonnegative `u`. With
+# `binaries_as_parameters` the binaries are parameters at the
+# combination's values instead of fixed variables.
 function _add_slacked_copy(
     nlp::MOI.ModelLike,
     model::Optimizer,
     problem::_Problem,
-    combination::AbstractDict
+    combination::AbstractDict;
+    binaries_as_parameters::Bool = false
     )
     variable_map = Dict{MOI.VariableIndex, MOI.VariableIndex}(
-        vi => MOI.add_variable(nlp) for vi in problem.variables)
+        vi => _add_nlp_variable(nlp,
+            binaries_as_parameters && haskey(combination, vi) ?
+                (combination[vi] ? 1.0 : 0.0) : nothing)
+        for vi in problem.variables)
     u = MOI.add_variable(nlp)
     MOI.add_constraint(nlp, u, MOI.GreaterThan(0.0))
     for ci in problem.variable_cis
@@ -334,7 +225,7 @@ function _add_slacked_copy(
         MOI.add_constraint(nlp, variable_map[vi],
             MOI.get(model.cache, MOI.ConstraintSet(), ci))
     end
-    for (binary, value) in combination
+    binaries_as_parameters || for (binary, value) in combination
         MOI.add_constraint(nlp, variable_map[binary],
             MOI.EqualTo(value ? 1.0 : 0.0))
     end

@@ -1,5 +1,5 @@
 using JuMP
-import HiGHS, Ipopt
+import ExaModels, HiGHS, Ipopt, MadNLP
 
 function _loa_optimizer(attrs::Pair...)
     return optimizer_with_attributes(
@@ -73,7 +73,7 @@ end
 # min x + y over [x >= 3] v [x <= 1] and [y >= x^2 + 1] v [y >= exp(x)]
 # with 0 <= x <= 4, 0 <= y <= 10: optimum 1 at (0, 1); the combination
 # (x >= 3, y >= exp(x)) is infeasible because exp(3) > 10.
-function _batched_test_model(attrs::Pair...)
+function _two_disjunction_test_model(attrs::Pair...)
     model = Model(_loa_optimizer(attrs...))
     set_silent(model)
     @variable(model, 0 <= x <= 4)
@@ -92,7 +92,7 @@ end
 # exactly-one rows and the propositional rows; a row mixing continuous
 # variables stays out, and LOA still reaches the optimum from it.
 function test_set_cover_model()
-    model, x, y = _batched_test_model()
+    model, x, y = _two_disjunction_test_model()
     z, w = model[:z], model[:w]
     @constraint(model, z[1] + w[1] >= 1)
     @constraint(model, x + z[1] <= 10)
@@ -134,60 +134,142 @@ function _all_combinations(problem::DA._Problem)
     end
 end
 
-function test_batched_subproblems_loa()
-    model, x, y = _batched_test_model(
-        DA.SubproblemMethod() => DA.BatchedSubproblems())
+# min x + y over [x >= 3] v [x <= 1] with y >= exp(x), 0 <= x <= 4 and
+# 0 <= y <= 10, the disjuncts empty and their rows global, gated by the
+# binaries (big-M 3): optimum 1 at (0, 1); x >= 3 needs exp(3) > 10.
+function _gated_test_model(nlp_solver, attrs::Pair...)
+    model = Model(optimizer_with_attributes(
+        () -> DA.Optimizer(nlp_solver, HiGHS.Optimizer), attrs...))
+    set_silent(model)
+    @variable(model, 0 <= x <= 4)
+    @variable(model, 0 <= y <= 10)
+    @variable(model, z[1:2], Bin)
+    @constraint(model, [1, z[1], z[2]] in DA.DisjunctionSet(
+        [MOI.AbstractScalarSet[], MOI.AbstractScalarSet[]]))
+    @constraint(model, x >= 3 - 3 * (1 - z[1]))
+    @constraint(model, x <= 1 + 3 * (1 - z[2]))
+    @constraint(model, y >= exp(x))
+    @objective(model, Min, x + y)
+    return model, x, y
+end
+
+_exa_nlp_solver() =
+    ExaModels.Optimizer(MadNLP.madnlp; print_level = MadNLP.ERROR)
+
+# One ExaModel serves every combination with the results of the default
+# method (which rebuilds through the ExaModels.Optimizer wrapper), and
+# LOA reaches the optimum on it
+function test_exa_model_subproblems()
+    method = DA.ExaModelSubproblems()
+    model, x, y = _gated_test_model(_exa_nlp_solver,
+        DA.SubproblemMethod() => method)
     optimize!(model)
     @test termination_status(model) == MOI.LOCALLY_SOLVED
     @test objective_value(model) ≈ 1.0 atol = 1e-4
     @test value(x) ≈ 0.0 atol = 1e-4
     @test value(y) ≈ 1.0 atol = 1e-4
-end
-
-# The stacked solve must reproduce the sequential results, and a batch
-# with an infeasible copy must fall back to them exactly.
-function test_batched_matches_sequential()
-    model, _, _ = _batched_test_model()
-    optimize!(model)
     optimizer = unsafe_backend(model)
     problem = DA._build_problem(optimizer)
-    batched = DA.BatchedSubproblems()
-    sub = DA._build_subproblem(batched, optimizer, problem)
+    sub = DA._build_subproblem(method, optimizer, problem)
+    reference = DA._build_subproblem(nothing, optimizer, problem)
     combinations = _all_combinations(problem)
-    @test length(combinations) == 4
-    sequential = DA._solve_nlps(nothing, optimizer, problem, sub.sequential,
-        combinations, nothing)
-    @test count(r -> r.feasible, sequential) == 3
-    feasible = [c for (c, r) in zip(combinations, sequential) if r.feasible]
-    stacked = DA._solve_nlps(batched, optimizer, problem, sub, feasible,
+    results = DA._solve_nlps(method, optimizer, problem, sub, combinations,
         nothing)
-    expected = [r for r in sequential if r.feasible]
-    @test all(r.feasible for r in stacked)
-    @test all(r.status == MOI.LOCALLY_SOLVED for r in stacked)
-    for (r, e) in zip(stacked, expected)
-        @test r.combination === e.combination
+    expected = DA._solve_nlps(nothing, optimizer, problem, reference,
+        combinations, nothing)
+    @test count(r -> r.feasible, results) == 1
+    @test sub.feasibility !== nothing
+    for (r, e) in zip(results, expected)
+        @test r.feasible == e.feasible
+        @test r.status == e.status
+        # the reused NLPF gives a restoration point when the default does
+        @test (r.point === nothing) == (e.point === nothing)
+        r.feasible || continue
         @test r.objective ≈ e.objective atol = 1e-5
         for (vi, value) in e.point
             @test r.point[vi] ≈ value atol = 1e-4
         end
     end
-    # the stacked feasibility pass classifies the copies and gives the
-    # infeasible one a restoration point instead of dropping it
-    mixed = DA._solve_nlps(batched, optimizer, problem, sub, combinations,
+end
+
+# Rows inside a disjunct, or an nlp_solver that is not
+# ExaModels.Optimizer(MadNLP.madnlp), are refused before the loop
+function test_exa_model_subproblems_errors()
+    method = DA.SubproblemMethod() => DA.ExaModelSubproblems()
+    model = Model(optimizer_with_attributes(
+        () -> DA.Optimizer(_exa_nlp_solver, HiGHS.Optimizer), method))
+    set_silent(model)
+    @variable(model, 0 <= x <= 4)
+    @variable(model, z[1:2], Bin)
+    @constraint(model, [1, z[1], z[2], x, x] in DA.DisjunctionSet([
+        [MOI.GreaterThan(3.0)], [MOI.LessThan(1.0)]]))
+    @objective(model, Min, x)
+    @test_throws ErrorException optimize!(model)
+    model, _, _ = _gated_test_model(Ipopt.Optimizer, method)
+    @test_throws ErrorException optimize!(model)
+    other_solver = () -> ExaModels.Optimizer(
+        (nlp; options...) -> MadNLP.madnlp(nlp; options...))
+    model, _, _ = _gated_test_model(other_solver, method)
+    @test_throws ErrorException optimize!(model)
+end
+
+# The kept solver's results do not depend on the order of the
+# combinations, and the remaining time bounds each solve
+function test_exa_model_subproblems_restart()
+    method = DA.ExaModelSubproblems()
+    model, _, _ = _gated_test_model(_exa_nlp_solver,
+        DA.SubproblemMethod() => method)
+    optimize!(model)
+    optimizer = unsafe_backend(model)
+    problem = DA._build_problem(optimizer)
+    sub = DA._build_subproblem(method, optimizer, problem)
+    combinations = _all_combinations(problem)
+    forward = DA._solve_nlps(method, optimizer, problem, sub, combinations,
         nothing)
-    for (r, e) in zip(mixed, sequential)
-        @test r.feasible == e.feasible
-        @test r.point !== nothing
-        r.feasible && @test r.objective ≈ e.objective atol = 1e-5
-        r.feasible || @test r.status == MOI.LOCALLY_INFEASIBLE
+    backward = reverse(DA._solve_nlps(method, optimizer, problem, sub,
+        reverse(combinations), nothing))
+    for (f, b) in zip(forward, backward)
+        @test f.status == b.status
+        @test f.feasible == b.feasible
+        f.feasible && @test f.objective == b.objective
     end
+    solved = forward[findfirst(r -> r.feasible, forward)]
+    timed_out = DA._solve_nlp(method, optimizer, problem, sub,
+        solved.combination, nothing; time_limit = time() - 1.0)
+    @test !timed_out.feasible
+    @test timed_out.status != MOI.LOCALLY_SOLVED
+    again = DA._solve_nlp(method, optimizer, problem, sub,
+        solved.combination, nothing)
+    @test again.feasible
+    @test again.objective == solved.objective
+end
+
+# Each penalized slack only adds its own coefficient to the master's
+# objective; the solver's objective stays equal to `oa_objective`.
+function test_penalized_slack_objective()
+    model, _, _ = _two_disjunction_test_model()
+    optimize!(model)
+    optimizer = unsafe_backend(model)
+    problem = DA._build_problem(optimizer)
+    master = DA._build_master(optimizer, problem)
+    slacks = [DA._add_penalized_slack(master, optimizer, sign)
+        for sign in (1, 1, -1)]
+    attr = MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}()
+    solver_objective = MOI.Utilities.canonical(MOI.get(master.model, attr))
+    @test solver_objective ≈ MOI.Utilities.canonical(master.oa_objective)
+    penalty = MOI.get(optimizer, DA.OASlack())
+    coefficients = Dict(term.variable => term.coefficient
+        for term in solver_objective.terms)
+    @test coefficients[master.alpha_oa] == 1.0
+    @test [coefficients[slack] for slack in slacks] ==
+        [penalty, penalty, -penalty]
 end
 
 # Two combinations per master solve through the no-good re-solve path
 # (HiGHS has no solution pool); same optimum, fewer master solves than
 # NLP solves.
 function test_multi_generation_cuts()
-    model, x, y = _batched_test_model(DA.MultiGenerationSize() => 2)
+    model, x, y = _two_disjunction_test_model(DA.MultiGenerationSize() => 2)
     optimize!(model)
     @test termination_status(model) == MOI.LOCALLY_SOLVED
     @test objective_value(model) ≈ 1.0 atol = 1e-4
@@ -203,10 +285,6 @@ function test_multi_generation_cuts()
     nlp_time = MOI.get(model, DA.NLPSolveTime())
     @test master_time > 0 && nlp_time > 0
     @test master_time + nlp_time <= MOI.get(model, MOI.SolveTimeSec())
-    stacked, _, _ = _batched_test_model(DA.MultiGenerationSize() => 2,
-        DA.SubproblemMethod() => DA.BatchedSubproblems())
-    optimize!(stacked)
-    @test objective_value(stacked) ≈ 1.0 atol = 1e-4
     @test_throws ErrorException MOI.set(DA.LOA(), DA.MultiGenerationSize(), 0)
     @test_throws ErrorException MOI.set(DA.LOA(), DA.MultiGenerationSize(),
         1.5)
@@ -218,14 +296,14 @@ function test_combination_sources()
     for source in (DA.Neighborhood(), DA.Neighborhood(around = :incumbent),
             DA.LPRounding(seed = 1), DA.RandomCombinations(seed = 1),
             DA.CutoffResolve(tolerance = 0.5))
-        model, x, y = _batched_test_model(DA.MultiGenerationSize() => 3,
+        model, x, y = _two_disjunction_test_model(DA.MultiGenerationSize() => 3,
             DA.CombinationSource() => source)
         optimize!(model)
         @test termination_status(model) == MOI.LOCALLY_SOLVED
         @test objective_value(model) ≈ 1.0 atol = 1e-4
         @test value(x) ≈ 0.0 atol = 1e-4
     end
-    model, _, _ = _batched_test_model()
+    model, _, _ = _two_disjunction_test_model()
     optimize!(model)
     optimizer = unsafe_backend(model)
     problem = DA._build_problem(optimizer)
@@ -1293,8 +1371,9 @@ end
     test_nested_disjunction()
     test_nested_disjunction_vacuous()
     test_quadratic_row_shapes()
-    test_batched_subproblems_loa()
-    test_batched_matches_sequential()
+    test_exa_model_subproblems()
+    test_exa_model_subproblems_errors()
+    test_exa_model_subproblems_restart()
     test_multi_generation_cuts()
     test_combination_sources()
     test_quadratic_objective()
@@ -1343,6 +1422,7 @@ end
 
 @testset "LOA units" begin
     test_set_cover_model()
+    test_penalized_slack_objective()
     test_set_cover_problem_master()
     test_cut_term_directions()
     test_activation_binary()
